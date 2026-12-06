@@ -20,6 +20,7 @@ import json
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BASE = "https://dadosabertos.compras.gov.br"
@@ -36,6 +37,9 @@ EP_CATMAT = "/modulo-material/4_consultarItemMaterial"
 
 # Os endpoints 3/4/5 sao por-ata e lentos; os demais respondem em segundos.
 _LENTOS = (EP_UNIDADES_ITEM, EP_EMPENHOS_ITEM, EP_ADESOES_ITEM)
+# A varredura de itens oscila de 1 s a mais de 90 s por pagina de 500 (medido em
+# 06/12/2026); com 90 s a pagina 1 estourava seis vezes e abortava a coleta.
+_MEDIOS = (EP_ITENS,)
 
 TAM_PAGINA_MAX = 500
 TAM_PAGINA_MIN = 10
@@ -55,12 +59,13 @@ class Cliente:
     """
 
     def __init__(self, dir_cache: Path | str = "cache", ttl_horas: float = 12.0,
-                 pausa_s: float = 0.15, log=print):
+                 pausa_s: float = 0.15, log=print, workers: int = 1):
         self.dir_cache = Path(dir_cache)
         self.dir_cache.mkdir(parents=True, exist_ok=True)
         self.ttl_s = ttl_horas * 3600
         self.pausa_s = pausa_s
         self.log = log
+        self.workers = workers
 
     # ---------------------------------------------------------------- cache
     def _caminho_cache(self, endpoint: str, params: dict) -> Path:
@@ -86,7 +91,7 @@ class Cliente:
             return em_cache
 
         url = f"{BASE}{endpoint}?" + urllib.parse.urlencode(params)
-        timeout = 300 if endpoint in _LENTOS else 90
+        timeout = 300 if endpoint in _LENTOS else 240 if endpoint in _MEDIOS else 90
         espera = 4.0
         for tentativa in range(1, tentativas + 1):
             try:
@@ -121,46 +126,62 @@ class Cliente:
     # ------------------------------------------------------------ paginacao
     def paginar(self, endpoint: str, params: dict, tam_pagina: int = TAM_PAGINA_MAX,
                 max_paginas: int = 0, rotulo: str = "") -> list[dict]:
-        """Percorre todas as paginas e devolve a lista concatenada de resultados."""
+        """Percorre todas as paginas e devolve a lista concatenada de resultados.
+
+        A pagina 1 revela o total e tem de funcionar. As demais saem em paralelo
+        (`self.workers` threads) e voltam na ordem; uma fracao pequena pode falhar
+        por timeout sem derrubar a varredura.
+        """
         tam_pagina = max(TAM_PAGINA_MIN, min(TAM_PAGINA_MAX, tam_pagina))
-        saida: list[dict] = []
-        pagina = 1
-        total_paginas = None
+
+        def buscar(n: int) -> dict:
+            return self._get(endpoint, dict(params, pagina=n, tamanhoPagina=tam_pagina),
+                             tentativas=6)
+
+        primeira = buscar(1)
+        saida: list[dict] = list(primeira.get("resultado") or [])
+        total_paginas = int(primeira.get("totalPaginas") or 0)
+        if rotulo and total_paginas > 1:
+            self.log(f"  {rotulo}: {primeira.get('totalRegistros')} registros "
+                     f"em {total_paginas} paginas")
+        if not saida or total_paginas <= 1:
+            return saida
+
+        ultima = total_paginas
+        if max_paginas and total_paginas > max_paginas:
+            ultima = max_paginas
+            self.log(f"  {rotulo}: parando em {max_paginas} paginas "
+                     f"(de {total_paginas}) por limite pedido")
+
+        # Varreduras de milhares de paginas sempre perdem algumas para timeout;
+        # abortar tudo por uma pagina jogava fora horas de coleta.
+        tolerancia = max(5, int(total_paginas * 0.02))
         puladas = 0
-        while True:
-            p = dict(params, pagina=pagina, tamanhoPagina=tam_pagina)
+        inicio = time.time()
+        restantes = list(range(2, ultima + 1))
+        with ThreadPoolExecutor(max_workers=max(1, self.workers)) as pool:
+            futuros = [pool.submit(buscar, n) for n in restantes]
             try:
-                dados = self._get(endpoint, p, tentativas=6)
-            except ApiErro as e:
-                # Varreduras de milhares de paginas sempre perdem algumas para
-                # timeout; abortar tudo por uma pagina jogava fora ~1h de coleta.
-                # A primeira pagina e a lista de paginas e tem de funcionar; no
-                # resto tolera-se uma fracao pequena, e o log registra o furo.
-                if total_paginas is None or str(e).startswith("HTTP 400"):
-                    raise
-                puladas += 1
-                self.log(f"  pagina {pagina}/{total_paginas} descartada: {e}")
-                if puladas > max(5, total_paginas * 0.02):
-                    raise ApiErro(f"{puladas} paginas falharam de {total_paginas}; "
-                                  f"abortando") from None
-                if pagina >= total_paginas:
-                    break
-                pagina += 1
-                continue
-            lote = dados.get("resultado") or []
-            saida.extend(lote)
-            if total_paginas is None:
-                total_paginas = int(dados.get("totalPaginas") or 0)
-                if rotulo and total_paginas > 1:
-                    self.log(f"  {rotulo}: {dados.get('totalRegistros')} registros "
-                             f"em {total_paginas} paginas")
-            if not lote or total_paginas is None or pagina >= total_paginas:
-                break
-            if max_paginas and pagina >= max_paginas:
-                self.log(f"  {rotulo}: parando em {max_paginas} paginas "
-                         f"(de {total_paginas}) por limite pedido")
-                break
-            pagina += 1
+                for feitas, (n, fut) in enumerate(zip(restantes, futuros), start=1):
+                    try:
+                        dados = fut.result()
+                    except ApiErro as e:
+                        if str(e).startswith("HTTP 400"):
+                            raise
+                        puladas += 1
+                        self.log(f"  pagina {n}/{total_paginas} descartada: {e}")
+                        if puladas > tolerancia:
+                            raise ApiErro(f"{puladas} paginas falharam de "
+                                          f"{total_paginas}; abortando") from None
+                        continue
+                    saida.extend(dados.get("resultado") or [])
+                    if feitas % 50 == 0 or n == ultima:
+                        self.log(f"  {rotulo or endpoint}: {n}/{ultima} paginas, "
+                                 f"{len(saida)} registros, {time.time() - inicio:.0f}s")
+            except BaseException:
+                for f in futuros:
+                    f.cancel()
+                raise
         if puladas:
             self.log(f"  ATENCAO: {puladas} pagina(s) sem dados em {rotulo or endpoint}")
         return saida

@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 330          # o limite do runner é 360; deixa margem
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -49,13 +49,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Guarda as paginas ja baixadas: se a API estiver lenta e o passo estourar o
+      # tempo, a proxima execucao continua de onde parou em vez de recomecar.
+      - name: Restaurar cache de paginas
+        uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: api-cache-${{ github.run_id }}
+          restore-keys: api-cache-
+
       - name: Gerar os dados
+        timeout-minutes: 290     # estoura antes do job, para o cache ainda ser salvo
         run: |
-          python gerar_site.py \
+          python -u gerar_site.py \
             --meses "${{ github.event.inputs.meses || '24' }}" \
             --dias-min "${{ github.event.inputs.dias_min || '30' }}" \
             --saldo "${{ github.event.inputs.saldo || '5000' }}" \
-            --threads 6
+            --threads 6 \
+            --paginas-paralelas 10 \
+            --ttl 72
+
+      - name: Salvar cache de paginas
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: cache
+          key: api-cache-${{ github.run_id }}
 
       - name: Conferir o que foi gerado
         run: |
@@ -75,4 +94,12 @@ jobs:
         with:
           path: site
       - id: deploy
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      # O GitHub as vezes nao acha o artefato recem-enviado; uma nova tentativa resolve.
+      - name: Aguardar antes de tentar de novo
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - id: deploy2
+        if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4

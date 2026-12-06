@@ -326,10 +326,13 @@ def main(argv=None) -> int:
     p.add_argument("--threads", type=int, default=6,
                    help="threads na verificacao de saldo (padrao: 6)")
     p.add_argument("--cache", default="cache")
-    p.add_argument("--ttl", type=float, default=6.0)
+    p.add_argument("--ttl", type=float, default=6.0,
+                   help="horas de validade do cache de paginas (padrao: 6)")
+    p.add_argument("--paginas-paralelas", type=int, default=1,
+                   help="paginas da varredura buscadas em paralelo (padrao: 1)")
     args = p.parse_args(argv)
 
-    cli = Cliente(dir_cache=args.cache, ttl_horas=args.ttl)
+    cli = Cliente(dir_cache=args.cache, ttl_horas=args.ttl, workers=args.paginas_paralelas)
     hoje = date.today()
     itens = coletar(cli, meses=args.meses, dias_min=args.dias_min,
                     pdms=args.pdm, uasgs=args.uasg, hoje=hoje)
