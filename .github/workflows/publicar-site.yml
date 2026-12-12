@@ -67,7 +67,8 @@ jobs:
             --saldo "${{ github.event.inputs.saldo || '5000' }}" \
             --threads 6 \
             --paginas-paralelas 10 \
-            --ttl 72
+            --ttl 72 \
+            --prazo-min 230
 
       - name: Salvar cache de paginas
         if: always()
