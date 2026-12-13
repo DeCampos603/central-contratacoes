@@ -66,6 +66,7 @@ class Cliente:
         self.pausa_s = pausa_s
         self.log = log
         self.workers = workers
+        self.pausa_segunda_passada = 30.0
 
     # ---------------------------------------------------------------- cache
     def _caminho_cache(self, endpoint: str, params: dict) -> Path:
@@ -84,11 +85,33 @@ class Cliente:
             return None
 
     # ----------------------------------------------------------------- http
-    def _get(self, endpoint: str, params: dict, tentativas: int = 4) -> dict:
+    def podar_cache(self) -> int:
+        """Apaga do diretorio de cache as paginas que ja passaram do TTL.
+
+        Sem isso o cache so cresce: cada dia grava arquivos com nomes novos e o
+        actions/cache leva todos adiante (chegou a 800 MB de paginas inuteis).
+        Subdiretorios (como `blocos/`) nao sao tocados.
+        """
+        if not self.ttl_s:
+            return 0
+        limite = time.time() - self.ttl_s
+        apagados = 0
+        for arq in self.dir_cache.glob("*.json"):
+            try:
+                if arq.stat().st_mtime < limite:
+                    arq.unlink()
+                    apagados += 1
+            except OSError:
+                pass
+        return apagados
+
+    def _get(self, endpoint: str, params: dict, tentativas: int = 4,
+             usar_cache: bool = True) -> dict:
         caminho = self._caminho_cache(endpoint, params)
-        em_cache = self._ler_cache(caminho)
-        if em_cache is not None:
-            return em_cache
+        if usar_cache:
+            em_cache = self._ler_cache(caminho)
+            if em_cache is not None:
+                return em_cache
 
         url = f"{BASE}{endpoint}?" + urllib.parse.urlencode(params)
         timeout = 300 if endpoint in _LENTOS else 240 if endpoint in _MEDIOS else 90
@@ -99,8 +122,9 @@ class Cliente:
                     url, headers={"accept": "*/*", "User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     dados = json.loads(resp.read().decode("utf-8"))
-                caminho.write_text(json.dumps(dados, ensure_ascii=False),
-                                   encoding="utf-8")
+                if usar_cache:
+                    caminho.write_text(json.dumps(dados, ensure_ascii=False),
+                                       encoding="utf-8")
                 time.sleep(self.pausa_s)
                 return dados
             except urllib.error.HTTPError as e:
@@ -128,15 +152,31 @@ class Cliente:
                 max_paginas: int = 0, rotulo: str = "") -> list[dict]:
         """Percorre todas as paginas e devolve a lista concatenada de resultados.
 
+        Paginas que falham ganham uma segunda passada; as que falham de novo sao
+        descartadas (com aviso) sem derrubar a varredura.
+        """
+        saida, perdidas = self._paginar(endpoint, params, tam_pagina=tam_pagina,
+                                        max_paginas=max_paginas, rotulo=rotulo)
+        if perdidas:
+            self.log(f"  ATENCAO: {len(perdidas)} pagina(s) sem dados em "
+                     f"{rotulo or endpoint}: {perdidas[:20]}")
+        return saida
+
+    def _paginar(self, endpoint: str, params: dict, *, tam_pagina: int = TAM_PAGINA_MAX,
+                 max_paginas: int = 0, rotulo: str = "", usar_cache: bool = True,
+                 log_cada: int = 50) -> tuple[list[dict], list[int]]:
+        """Devolve (registros, paginas_perdidas).
+
         A pagina 1 revela o total e tem de funcionar. As demais saem em paralelo
-        (`self.workers` threads) e voltam na ordem; uma fracao pequena pode falhar
-        por timeout sem derrubar a varredura.
+        (`self.workers` threads). As que falharem voltam numa segunda passada, ao
+        fim, quando a API ja teve tempo de se recuperar: nos logs de 13/12/2026 as
+        falhas vinham em rajadas de poucos minutos, nao em paginas especificas.
         """
         tam_pagina = max(TAM_PAGINA_MIN, min(TAM_PAGINA_MAX, tam_pagina))
 
         def buscar(n: int) -> dict:
             return self._get(endpoint, dict(params, pagina=n, tamanhoPagina=tam_pagina),
-                             tentativas=6)
+                             tentativas=6, usar_cache=usar_cache)
 
         primeira = buscar(1)
         saida: list[dict] = list(primeira.get("resultado") or [])
@@ -145,7 +185,7 @@ class Cliente:
             self.log(f"  {rotulo}: {primeira.get('totalRegistros')} registros "
                      f"em {total_paginas} paginas")
         if not saida or total_paginas <= 1:
-            return saida
+            return saida, []
 
         ultima = total_paginas
         if max_paginas and total_paginas > max_paginas:
@@ -156,35 +196,44 @@ class Cliente:
         # Varreduras de milhares de paginas sempre perdem algumas para timeout;
         # abortar tudo por uma pagina jogava fora horas de coleta.
         tolerancia = max(5, int(total_paginas * 0.02))
-        puladas = 0
         inicio = time.time()
-        restantes = list(range(2, ultima + 1))
-        with ThreadPoolExecutor(max_workers=max(1, self.workers)) as pool:
-            futuros = [pool.submit(buscar, n) for n in restantes]
-            try:
-                for feitas, (n, fut) in enumerate(zip(restantes, futuros), start=1):
-                    try:
-                        dados = fut.result()
-                    except ApiErro as e:
-                        if str(e).startswith("HTTP 400"):
-                            raise
-                        puladas += 1
-                        self.log(f"  pagina {n}/{total_paginas} descartada: {e}")
-                        if puladas > tolerancia:
-                            raise ApiErro(f"{puladas} paginas falharam de "
-                                          f"{total_paginas}; abortando") from None
-                        continue
-                    saida.extend(dados.get("resultado") or [])
-                    if feitas % 50 == 0 or n == ultima:
-                        self.log(f"  {rotulo or endpoint}: {n}/{ultima} paginas, "
-                                 f"{len(saida)} registros, {time.time() - inicio:.0f}s")
-            except BaseException:
-                for f in futuros:
-                    f.cancel()
-                raise
-        if puladas:
-            self.log(f"  ATENCAO: {puladas} pagina(s) sem dados em {rotulo or endpoint}")
-        return saida
+
+        def passada(paginas: list[int], pausa_antes: float = 0.0) -> list[int]:
+            if pausa_antes:
+                time.sleep(pausa_antes)
+            falhas: list[int] = []
+            with ThreadPoolExecutor(max_workers=max(1, self.workers)) as pool:
+                futuros = [pool.submit(buscar, n) for n in paginas]
+                try:
+                    for feitas, (n, fut) in enumerate(zip(paginas, futuros), start=1):
+                        try:
+                            dados = fut.result()
+                        except ApiErro as e:
+                            if str(e).startswith("HTTP 400"):
+                                raise
+                            falhas.append(n)
+                            self.log(f"  pagina {n}/{total_paginas} falhou: {e}")
+                            continue
+                        saida.extend(dados.get("resultado") or [])
+                        if log_cada and (feitas % log_cada == 0 or n == paginas[-1]):
+                            self.log(f"  {rotulo or endpoint}: {feitas}/{len(paginas)} "
+                                     f"paginas, {len(saida)} registros, "
+                                     f"{time.time() - inicio:.0f}s")
+                except BaseException:
+                    for f in futuros:
+                        f.cancel()
+                    raise
+            return falhas
+
+        falhas = passada(list(range(2, ultima + 1)))
+        if falhas:
+            self.log(f"  {rotulo or endpoint}: segunda passada em {len(falhas)} "
+                     f"pagina(s)")
+            falhas = passada(falhas, pausa_antes=self.pausa_segunda_passada)
+        if len(falhas) > tolerancia:
+            raise ApiErro(f"{len(falhas)} paginas falharam de {total_paginas}; "
+                          f"abortando")
+        return saida, falhas
 
     # ------------------------------------------------------------ consultas
     def itens_arp(self, vigencia_inicial_min: str, vigencia_inicial_max: str,
@@ -201,6 +250,21 @@ class Cliente:
         params["dataVigenciaInicialMin"] = vigencia_inicial_min
         params["dataVigenciaInicialMax"] = vigencia_inicial_max
         return self.paginar(EP_ITENS, params, rotulo="itens ARP")
+
+    def itens_arp_bloco(self, vigencia_inicial_min: str, vigencia_inicial_max: str,
+                        **filtros) -> tuple[list[dict], list[int]]:
+        """Como `itens_arp`, para um bloco curto da janela, SEM cache por pagina.
+
+        Devolve (registros, paginas_perdidas). Quem chama guarda o bloco inteiro
+        ja filtrado (ver `adesao.blocos`); gravar cada pagina crua em disco so
+        enchia o cache com centenas de MB que nunca eram relidos.
+        """
+        params = {k: v for k, v in filtros.items() if v not in (None, "", [])}
+        params["dataVigenciaInicialMin"] = vigencia_inicial_min
+        params["dataVigenciaInicialMax"] = vigencia_inicial_max
+        return self._paginar(EP_ITENS, params, usar_cache=False,
+                             rotulo=f"itens ARP {vigencia_inicial_min[:7]}",
+                             log_cada=0)
 
     def itens_da_ata(self, numero_controle_pncp_ata: str) -> list[dict]:
         """2.1 -- todos os itens de uma ata, com maximoAdesao e quantidadeEmpenhada."""

@@ -10,6 +10,10 @@ name: Publicar a Central de Contratações
 #   varredura nacional de 24 meses ... ~2.540 páginas x 1,3 s  ~= 55 min
 #   verificação de saldo ............. 0,57 s/item com 6 threads
 #     (5.000 itens ~= 47 min; ~1,8% falham e ficam como "não verificado")
+# Em dez/2026 a varredura completa passou a levar de 2 a 4 horas (~3.030 páginas,
+# API lenta). Desde então ela é feita por blocos mensais com cópia entre dias:
+# por execução só se baixam os blocos recentes e alguns antigos em rodízio
+# (ver adesao/blocos.py).
 
 on:
   schedule:
@@ -49,14 +53,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Guarda as paginas ja baixadas: se a API estiver lenta e o passo estourar o
-      # tempo, a proxima execucao continua de onde parou em vez de recomecar.
-      - name: Restaurar cache de paginas
+      # Guarda as copias dos blocos mensais (cache/blocos) e as consultas de saldo
+      # recentes. Os blocos valem entre dias; se o passo estourar o tempo, os que
+      # ja foram baixados ficam para a proxima execucao.
+      # O prefixo mudou de api-cache- para blocos-v1- para nao restaurar as
+      # centenas de MB de paginas cruas do formato antigo.
+      - name: Restaurar cache
         uses: actions/cache/restore@v4
         with:
           path: cache
-          key: api-cache-${{ github.run_id }}
-          restore-keys: api-cache-
+          key: blocos-v1-${{ github.run_id }}
+          restore-keys: blocos-v1-
 
       - name: Gerar os dados
         timeout-minutes: 290     # estoura antes do job, para o cache ainda ser salvo
@@ -68,14 +75,15 @@ jobs:
             --threads 6 \
             --paginas-paralelas 10 \
             --ttl 72 \
+            --prazo-varredura-min 120 \
             --prazo-min 230
 
-      - name: Salvar cache de paginas
+      - name: Salvar cache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: cache
-          key: api-cache-${{ github.run_id }}
+          key: blocos-v1-${{ github.run_id }}
 
       - name: Conferir o que foi gerado
         run: |
