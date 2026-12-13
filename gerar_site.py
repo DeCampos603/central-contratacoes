@@ -34,6 +34,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from adesao.api import Cliente
+from adesao.blocos import coletar_por_blocos
 from adesao.busca import _data, _num, LARGURA_NUMERO_ITEM
 
 DIR_SITE = Path("site")
@@ -95,10 +96,14 @@ def _compra(it: dict) -> str:
 
 
 def coletar(cli: Cliente, *, meses: int, dias_min: int, pdms: list[int] | None,
-            uasgs: list[str] | None, hoje: date, log=print) -> list[dict]:
-    """Varre `2_consultarARPItem` e devolve os itens ainda vigentes."""
-    inicio = (hoje - timedelta(days=int(meses * 30.5))).isoformat()
-    fim = hoje.isoformat()
+            uasgs: list[str] | None, hoje: date, dir_blocos: Path | str,
+            dias_recentes: int = 60, antigos_por_execucao: int = 4,
+            prazo_varredura: float | None = None, log=print) -> list[dict]:
+    """Varre `2_consultarARPItem` por blocos mensais e devolve os itens vigentes.
+
+    Ver `adesao.blocos` para o porque dos blocos e da copia entre dias.
+    """
+    inicio = hoje - timedelta(days=int(meses * 30.5))
     corte = hoje + timedelta(days=dias_min)
 
     consultas: list[dict] = []
@@ -112,15 +117,22 @@ def coletar(cli: Cliente, *, meses: int, dias_min: int, pdms: list[int] | None,
     brutos: list[dict] = []
     for filtros in consultas:
         rotulo = ", ".join(f"{k}={v}" for k, v in filtros.items()) or "varredura nacional"
-        log(f"[coleta] {rotulo} (vigencia inicial {inicio} a {fim})...")
+        log(f"[coleta] {rotulo} (vigencia inicial {inicio} a {hoje})...")
         t0 = time.time()
-        brutos.extend(cli.itens_arp(inicio, fim, **filtros))
+        brutos.extend(coletar_por_blocos(
+            cli, inicio=inicio, hoje=hoje, filtros=filtros, dir_copias=dir_blocos,
+            dias_recentes=dias_recentes, antigos_por_execucao=antigos_por_execucao,
+            prazo=prazo_varredura, log=log))
         log(f"          {len(brutos)} itens acumulados em {time.time()-t0:.0f}s")
 
     vistos: set[tuple] = set()
     vigentes: list[dict] = []
     for it in brutos:
         if it.get("itemExcluido"):
+            continue
+        # Os blocos comecam no dia 1 do mes; aqui vale a data exata da janela.
+        ini_vig = _data(it.get("dataVigenciaInicial"))
+        if ini_vig and ini_vig < inicio:
             continue
         fim_vig = _data(it.get("dataVigenciaFinal"))
         if not fim_vig or fim_vig < corte:
@@ -342,13 +354,32 @@ def main(argv=None) -> int:
     p.add_argument("--prazo-min", type=float, default=0,
                    help="minutos a partir do inicio apos os quais a verificacao de "
                         "saldo para e o site e escrito com o que houver (0: sem prazo)")
+    p.add_argument("--prazo-varredura-min", type=float, default=0,
+                   help="minutos a partir do inicio apos os quais a varredura so baixa "
+                        "blocos sem copia; os demais seguem com a copia (0: sem prazo)")
+    p.add_argument("--dias-recentes", type=int, default=60,
+                   help="blocos com vigencia inicial nestes ultimos dias sao baixados "
+                        "todo dia (padrao: 60)")
+    p.add_argument("--blocos-antigos", type=int, default=4,
+                   help="blocos antigos renovados por execucao, os de copia mais velha "
+                        "primeiro (padrao: 4)")
     args = p.parse_args(argv)
-    prazo = time.time() + args.prazo_min * 60 if args.prazo_min else None
+    t_inicio = time.time()
+    prazo = t_inicio + args.prazo_min * 60 if args.prazo_min else None
+    prazo_varredura = (t_inicio + args.prazo_varredura_min * 60
+                       if args.prazo_varredura_min else None)
 
     cli = Cliente(dir_cache=args.cache, ttl_horas=args.ttl, workers=args.paginas_paralelas)
+    podados = cli.podar_cache()
+    if podados:
+        print(f"[cache] {podados} paginas vencidas apagadas")
     hoje = date.today()
     itens = coletar(cli, meses=args.meses, dias_min=args.dias_min,
-                    pdms=args.pdm, uasgs=args.uasg, hoje=hoje)
+                    pdms=args.pdm, uasgs=args.uasg, hoje=hoje,
+                    dir_blocos=Path(args.cache) / "blocos",
+                    dias_recentes=args.dias_recentes,
+                    antigos_por_execucao=args.blocos_antigos,
+                    prazo_varredura=prazo_varredura)
     if not itens:
         print("Nada coletado.", file=sys.stderr)
         return 1

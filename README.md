@@ -58,6 +58,14 @@ O workflow [`publicar-site.yml`](.github/workflows/publicar-site.yml) roda todo 
 às 06h40 (BRT): gera os dados da Adesão e publica via **Pages → Source: GitHub
 Actions**. Os dados vão como artefato, sem serem commitados.
 
+A varredura é feita por **blocos de um mês** de vigência inicial, e cada bloco
+fica guardado (já filtrado, em `cache/blocos`) de um dia para o outro pelo
+`actions/cache`. Por execução só se baixam os blocos dos últimos ~60 dias e 4
+blocos antigos em rodízio; os demais vêm da cópia. A primeira execução, sem
+cópia, ainda baixa tudo. Detalhes em [`adesao/blocos.py`](adesao/blocos.py).
+
+Testes (sem rede): `python -m unittest discover -s tests`.
+
 ## Números medidos
 
 Contra os serviços reais, em 26–27/08/2026 — não são estimativas:
@@ -101,6 +109,8 @@ site/assets/procurador.js  busca ao vivo no PNCP
 site/assets/adesao.js      dados pré-gerados + ponte para o Raio-X
 site/assets/raiox.js       consulta ao vivo, cinco estados de fonte
 adesao/                    cliente Python da API de dados abertos
+adesao/blocos.py           varredura por blocos mensais com cópia entre dias
+tests/                     testes com a API simulada
 gerar_site.py              gera site/data (índice + uma fatia por PDM)
 ```
 
