@@ -139,7 +139,7 @@ def coletar(cli: Cliente, *, meses: int, dias_min: int, pdms: list[int] | None,
 
 
 def enriquecer(cli: Cliente, itens: list[dict], limite: int, *, threads: int = 6,
-               log=print) -> int:
+               prazo: float | None = None, log=print) -> int:
     """Anota saldoAdesoes/aceitaAdesao nos `limite` itens mais baratos.
 
     Sequencial isso mede ~8,7 s por item (o endpoint costuma responder em 0,2 s
@@ -149,6 +149,10 @@ def enriquecer(cli: Cliente, itens: list[dict], limite: int, *, threads: int = 6
 
     Itens nao enriquecidos ficam SEM a chave `_saldo` e vao para o site como
     "nao verificado" -- nunca como zero.
+
+    `prazo` (epoch, opcional): depois dele nenhum item novo e consultado; os que
+    ja estao em voo terminam e o site e escrito com o que deu tempo. Assim um dia
+    de API lenta publica menos saldos verificados em vez de nao publicar nada.
     """
     alvos = sorted(itens, key=lambda it: _num(it.get("valorUnitario")) or 9e18)[:limite]
     if not alvos:
@@ -160,6 +164,8 @@ def enriquecer(cli: Cliente, itens: list[dict], limite: int, *, threads: int = 6
     trava = threading.Lock()
 
     def tarefa(it: dict) -> bool:
+        if prazo is not None and time.time() > prazo:
+            return False
         try:
             unidades = cli.unidades_item(
                 it.get("numeroAtaRegistroPreco"), it.get("codigoUnidadeGerenciadora"),
@@ -182,6 +188,9 @@ def enriquecer(cli: Cliente, itens: list[dict], limite: int, *, threads: int = 6
                 log(f"        {total}/{len(alvos)} ({time.time()-t0:.0f}s)")
 
     dur = time.time() - t0
+    if prazo is not None and time.time() > prazo:
+        log(f"[saldo] prazo atingido: {len(alvos) - feitos} itens ficam como "
+            f"'nao verificado'.")
     log(f"[saldo] {feitos} itens verificados em {dur:.0f}s "
         f"({dur/max(1,len(alvos)):.1f}s por item).")
     return feitos
@@ -330,7 +339,11 @@ def main(argv=None) -> int:
                    help="horas de validade do cache de paginas (padrao: 6)")
     p.add_argument("--paginas-paralelas", type=int, default=1,
                    help="paginas da varredura buscadas em paralelo (padrao: 1)")
+    p.add_argument("--prazo-min", type=float, default=0,
+                   help="minutos a partir do inicio apos os quais a verificacao de "
+                        "saldo para e o site e escrito com o que houver (0: sem prazo)")
     args = p.parse_args(argv)
+    prazo = time.time() + args.prazo_min * 60 if args.prazo_min else None
 
     cli = Cliente(dir_cache=args.cache, ttl_horas=args.ttl, workers=args.paginas_paralelas)
     hoje = date.today()
@@ -340,7 +353,7 @@ def main(argv=None) -> int:
         print("Nada coletado.", file=sys.stderr)
         return 1
     if args.saldo:
-        enriquecer(cli, itens, args.saldo, threads=args.threads)
+        enriquecer(cli, itens, args.saldo, threads=args.threads, prazo=prazo)
     resumo = escrever(itens, hoje=hoje)
     print(f"\nOK: {resumo['totalItens']} itens, {resumo['totalAtas']} atas, "
           f"{resumo['totalPdms']} PDMs.")
