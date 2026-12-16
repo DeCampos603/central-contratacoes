@@ -268,28 +268,31 @@ button.acao.bcms-btn--principal:hover {
   border-collapse: separate;
   border-spacing: 0;
   width: 100%;
-  font-size: var(--bcms-t-sm);
+  min-width: 0;
+  font-size: clamp(0.6875rem, 0.54rem + 0.28vw, 0.84rem);
   font-variant-numeric: tabular-nums;
 }
 
 .tabela th,
 .tabela td {
-  padding: var(--bcms-e-3);
+  padding: clamp(5px, 0.45vw, 9px) clamp(5px, 0.5vw, 10px);
   text-align: start;
   border-bottom: 1px solid var(--bcms-linha);
   vertical-align: top;
+  overflow-wrap: anywhere;
 }
 
 .tabela th {
   position: sticky;
   top: 0;
   background: var(--bcms-superficie-2);
-  font-size: var(--bcms-t-xs);
+  font-size: clamp(0.625rem, 0.5rem + 0.2vw, 0.74rem);
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.025em;
+  line-height: 1.2;
   color: var(--bcms-texto-2);
-  white-space: nowrap;
+  white-space: normal;
   z-index: 2;
 }
 
@@ -630,7 +633,7 @@ dialog::backdrop {
   }
 
   .tabela table {
-    min-width: 720px;
+    min-width: 620px;
     font-size: var(--bcms-t-xs);
   }
 
