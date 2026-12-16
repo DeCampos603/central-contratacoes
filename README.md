@@ -121,3 +121,9 @@ gerar_site.py              gera site/data (índice + uma fatia por PDM)
 - `raiox-fornecedor-api` — a API que a aba Raio-X consulta
 - `Monitor-Contratacoes-Diario` — alerta diário por e-mail de licitações de saúde
   no RJ; segue separado, com escopo próprio
+
+## Autoria e direitos
+
+Desenvolvido por **3º Sgt De Campos**, Aux SALC do Batalhão Central de Manutenção e Suprimento (BCMS).
+
+Todos os direitos reservados. Sistema de uso interno da administração militar: ter acesso ao código não autoriza seu uso, cópia ou distribuição. Veja [LICENSE](LICENSE).
